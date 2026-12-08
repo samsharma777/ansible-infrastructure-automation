@@ -1,1 +1,89 @@
+name: Tomcat Health Check
 
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  health-check:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 15
+
+    env:
+      SEMAPHORE_URL: ${{ vars.SEMAPHORE_URL }}
+      SEMAPHORE_TOKEN: ${{ secrets.SEMAPHORE_TOKEN }}
+      PROJECT_ID: ${{ vars.SEMAPHORE_PROJECT_ID }}
+      TEMPLATE_ID: ${{ vars.HEALTHCHECK_TEMPLATE_ID }}
+
+    steps:
+      - name: Verify runner
+        run: |
+          hostname
+          whoami
+          curl --version | head -1
+
+      - name: Verify Semaphore connectivity
+        run: |
+          curl -sS --fail \
+            -H "Authorization: Bearer $SEMAPHORE_TOKEN" \
+            "$SEMAPHORE_URL/api/projects" | jq .
+
+      - name: Trigger Tomcat health check
+        id: semaphore
+        run: |
+          set -euo pipefail
+
+          RESPONSE=$(curl -sS --fail \
+            -X POST \
+            -H "Authorization: Bearer $SEMAPHORE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"template_id\":$TEMPLATE_ID}" \
+            "$SEMAPHORE_URL/api/project/$PROJECT_ID/tasks")
+
+          TASK_ID=$(echo "$RESPONSE" | jq -er '.id')
+
+          echo "Semaphore Task ID: $TASK_ID"
+          echo "task_id=$TASK_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Monitor Semaphore task
+        env:
+          TASK_ID: ${{ steps.semaphore.outputs.task_id }}
+        run: |
+          set -euo pipefail
+
+          for attempt in $(seq 1 60); do
+
+            STATUS=$(curl -sS --fail \
+              -H "Authorization: Bearer $SEMAPHORE_TOKEN" \
+              "$SEMAPHORE_URL/api/project/$PROJECT_ID/tasks/$TASK_ID" \
+              | jq -er '.status')
+
+            echo "Attempt $attempt: Task status = $STATUS"
+
+            case "$STATUS" in
+              success)
+                echo "Tomcat health check PASSED"
+                exit 0
+                ;;
+              error|failed|stopped|rejected|canceled|cancelled)
+                echo "Tomcat health check FAILED: $STATUS"
+                exit 1
+                ;;
+            esac
+
+            sleep 10
+          done
+
+          echo "Timed out waiting for Semaphore task"
+          exit 1
+
+      - name: Display Ansible execution logs
+        if: ${{ always() && steps.semaphore.outputs.task_id != '' }}
+        env:
+          TASK_ID: ${{ steps.semaphore.outputs.task_id }}
+        run: |
+          curl -sS --fail \
+            -H "Authorization: Bearer $SEMAPHORE_TOKEN" \
+            "$SEMAPHORE_URL/api/project/$PROJECT_ID/tasks/$TASK_ID/output" \
+            | jq -r '.[].output'
