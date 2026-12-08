@@ -1,1 +1,137 @@
 
+name: Tomcat Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: "Confirm rollback to Tomcat 9.0.121"
+        required: true
+        type: choice
+        default: "CANCEL"
+        options:
+          - "CANCEL"
+          - "ROLLBACK"
+
+permissions: {}
+
+concurrency:
+  group: tomcat-maintenance
+  cancel-in-progress: false
+
+jobs:
+  tomcat-rollback:
+    if: ${{ inputs.confirmation == 'ROLLBACK' }}
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 30
+
+    env:
+      SEMAPHORE_URL: ${{ vars.SEMAPHORE_URL }}
+      SEMAPHORE_TOKEN: ${{ secrets.SEMAPHORE_TOKEN }}
+      PROJECT_ID: ${{ vars.SEMAPHORE_PROJECT_ID }}
+      TEMPLATE_ID: ${{ vars.ROLLBACK_TEMPLATE_ID }}
+
+    steps:
+
+      - name: Validate rollback configuration
+        run: |
+          set -euo pipefail
+
+          : "${SEMAPHORE_URL:?Missing Semaphore URL}"
+          : "${SEMAPHORE_TOKEN:?Missing Semaphore token}"
+          : "${PROJECT_ID:?Missing project ID}"
+          : "${TEMPLATE_ID:?Missing rollback template ID}"
+
+          echo "Rollback confirmed"
+          echo "Project ID: $PROJECT_ID"
+          echo "Template ID: $TEMPLATE_ID"
+
+      - name: Verify Semaphore connectivity
+        run: |
+          set -euo pipefail
+
+          curl -sS --fail --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $SEMAPHORE_TOKEN" \
+            "$SEMAPHORE_URL/api/projects" | jq .
+
+      - name: Verify rollback template
+        run: |
+          set -euo pipefail
+
+          curl -sS --fail --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $SEMAPHORE_TOKEN" \
+            "$SEMAPHORE_URL/api/project/$PROJECT_ID/templates" \
+            | jq -e --arg id "$TEMPLATE_ID" \
+              '.[] | select(
+                (.id | tostring) == $id and
+                .name == "Tomcat - Manual Rollback" and
+                .playbook == "rollback-tomcat-v2.yml"
+              ) | {id, name, playbook}'
+
+          echo "Rollback template verified"
+
+      - name: Trigger Tomcat rollback
+        id: semaphore
+        run: |
+          set -euo pipefail
+
+          RESPONSE=$(curl -sS --fail \
+            --connect-timeout 10 --max-time 30 \
+            -X POST \
+            -H "Authorization: Bearer $SEMAPHORE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"template_id\":$TEMPLATE_ID}" \
+            "$SEMAPHORE_URL/api/project/$PROJECT_ID/tasks")
+
+          TASK_ID=$(echo "$RESPONSE" | jq -er '.id')
+
+          echo "Semaphore Task ID: $TASK_ID"
+          echo "task_id=$TASK_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Monitor Tomcat rollback
+        env:
+          TASK_ID: ${{ steps.semaphore.outputs.task_id }}
+        run: |
+          set -euo pipefail
+
+          for attempt in $(seq 1 120); do
+
+            STATUS=$(curl -sS --fail \
+              --connect-timeout 10 --max-time 30 \
+              -H "Authorization: Bearer $SEMAPHORE_TOKEN" \
+              "$SEMAPHORE_URL/api/project/$PROJECT_ID/tasks/$TASK_ID" \
+              | jq -er '.status')
+
+            echo "Attempt $attempt: Status = $STATUS"
+
+            case "$STATUS" in
+              success)
+                echo "Tomcat rollback SUCCESSFUL"
+                exit 0
+                ;;
+              error|failed|stopped|rejected|canceled|cancelled)
+                echo "Tomcat rollback FAILED: $STATUS"
+                exit 1
+                ;;
+            esac
+
+            sleep 10
+          done
+
+          echo "Timed out waiting for Semaphore"
+          echo "Check Semaphore task status before retrying"
+          exit 1
+
+      - name: Display Ansible execution logs
+        if: ${{ always() && steps.semaphore.outputs.task_id != '' }}
+        env:
+          TASK_ID: ${{ steps.semaphore.outputs.task_id }}
+        run: |
+          set -euo pipefail
+
+          curl -sS --fail \
+            --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $SEMAPHORE_TOKEN" \
+            "$SEMAPHORE_URL/api/project/$PROJECT_ID/tasks/$TASK_ID/output" \
+            | jq -r '.[].output'
+
