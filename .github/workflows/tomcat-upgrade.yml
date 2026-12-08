@@ -1,13 +1,16 @@
-
 name: Tomcat Upgrade
 
-"on":
+on:
   workflow_dispatch:
     inputs:
       confirmation:
-        description: "Type UPGRADE to confirm Tomcat 9.0.124 upgrade"
+        description: "Confirm Tomcat 9.0.124 upgrade"
         required: true
-        type: string
+        type: choice
+        default: "CANCEL"
+        options:
+          - "CANCEL"
+          - "UPGRADE"
 
 permissions: {}
 
@@ -28,12 +31,14 @@ jobs:
       CONFIRMATION: ${{ inputs.confirmation }}
 
     steps:
+
+      # Step 1: Validate upgrade confirmation
       - name: Validate upgrade confirmation
         run: |
           set -euo pipefail
 
           if [ "$CONFIRMATION" != "UPGRADE" ]; then
-            echo "Upgrade confirmation is incorrect"
+            echo "Upgrade was not approved."
             exit 1
           fi
 
@@ -43,23 +48,48 @@ jobs:
           : "${TEMPLATE_ID:?Missing template ID}"
 
           echo "Upgrade confirmed"
+          echo "Project ID: $PROJECT_ID"
+          echo "Template ID: $TEMPLATE_ID"
 
+      # Step 2: Verify Semaphore connectivity
       - name: Verify Semaphore connectivity
         run: |
           set -euo pipefail
 
           curl -sS --fail \
-            --connect-timeout 10 --max-time 30 \
+            --connect-timeout 10 \
+            --max-time 30 \
             -H "Authorization: Bearer $SEMAPHORE_TOKEN" \
             "$SEMAPHORE_URL/api/projects" | jq .
 
+      # Step 3: Verify correct upgrade template
+      - name: Verify upgrade template
+        run: |
+          set -euo pipefail
+
+          curl -sS --fail \
+            --connect-timeout 10 \
+            --max-time 30 \
+            -H "Authorization: Bearer $SEMAPHORE_TOKEN" \
+            "$SEMAPHORE_URL/api/project/$PROJECT_ID/templates" \
+            | jq -e --arg id "$TEMPLATE_ID" \
+              '.[] | select(
+                (.id | tostring) == $id and
+                .name == "Tomcat - Upgrade to 9.0.124" and
+                .playbook == "upgrade-tomcat-v2.yml"
+              ) | {id, name, playbook}'
+
+          echo "Upgrade template verified"
+
+      # Step 4: Trigger Semaphore upgrade task
       - name: Trigger Tomcat upgrade
         id: semaphore
         run: |
           set -euo pipefail
 
           RESPONSE=$(curl -sS --fail \
-            --connect-timeout 10 --max-time 30 \
+            --connect-timeout 10 \
+            --max-time 30 \
             -X POST \
             -H "Authorization: Bearer $SEMAPHORE_TOKEN" \
             -H "Content-Type: application/json" \
@@ -71,6 +101,7 @@ jobs:
           echo "Semaphore Task ID: $TASK_ID"
           echo "task_id=$TASK_ID" >> "$GITHUB_OUTPUT"
 
+      # Step 5: Monitor Semaphore task
       - name: Monitor Tomcat upgrade
         env:
           TASK_ID: ${{ steps.semaphore.outputs.task_id }}
@@ -80,7 +111,8 @@ jobs:
           for attempt in $(seq 1 120); do
 
             STATUS=$(curl -sS --fail \
-              --connect-timeout 10 --max-time 30 \
+              --connect-timeout 10 \
+              --max-time 30 \
               -H "Authorization: Bearer $SEMAPHORE_TOKEN" \
               "$SEMAPHORE_URL/api/project/$PROJECT_ID/tasks/$TASK_ID" \
               | jq -er '.status')
@@ -92,6 +124,7 @@ jobs:
                 echo "Tomcat upgrade SUCCESSFUL"
                 exit 0
                 ;;
+
               error|failed|stopped|rejected|canceled|cancelled)
                 echo "Tomcat upgrade FAILED: $STATUS"
                 exit 1
@@ -102,9 +135,10 @@ jobs:
           done
 
           echo "Timed out waiting for Semaphore"
-          echo "Check Semaphore before retrying"
+          echo "Check Semaphore task status before retrying"
           exit 1
 
+      # Step 6: Display Ansible execution logs
       - name: Display Ansible execution logs
         if: ${{ always() && steps.semaphore.outputs.task_id != '' }}
         env:
@@ -113,8 +147,8 @@ jobs:
           set -euo pipefail
 
           curl -sS --fail \
-            --connect-timeout 10 --max-time 30 \
+            --connect-timeout 10 \
+            --max-time 30 \
             -H "Authorization: Bearer $SEMAPHORE_TOKEN" \
             "$SEMAPHORE_URL/api/project/$PROJECT_ID/tasks/$TASK_ID/output" \
             | jq -r '.[].output'
-
