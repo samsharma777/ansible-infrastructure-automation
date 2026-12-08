@@ -1,0 +1,22 @@
+name: Runner Test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test-runner:
+    runs-on: self-hosted
+
+    steps:
+      - name: Check Linux server
+        run: |
+          hostname
+          whoami
+          uptime
+          ansible --version
+
+      - name: Check Semaphore
+        run: |
+          curl -sS --fail -o /dev/null \
+            -w "HTTP Status: %{http_code}\n" \
+            http://127.0.0.1:3000
